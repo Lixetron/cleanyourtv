@@ -56,7 +56,7 @@ SCREENSHOT_WANTED = {
     "fix_time_on_wake", "fix_time_delay_seconds", "hold_input_keycodes",
     "source_panel_action", "source_panel_extra", "source_panel_service", "stock_home_redirect",
     "tile_menu", "top_menu", "vpn_app", "wallpaper", "wallpaper_captions", "wallpaper_dim",
-    "wallpaper_moods", "wallpaper_order", "wallpaper_true_color", "wifi_label_width",
+    "wallpaper_moods", "wallpaper_order", "wallpaper_true_color", "wait_storage", "wifi_label_width",
     "wifi_status_color",
 }
 

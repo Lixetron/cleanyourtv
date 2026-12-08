@@ -107,6 +107,19 @@ class ScenarioTest(unittest.TestCase):
         self.assertEqual(trace.recording_ms(["input keyevent KEYCODE_HOME", "sleep 4"]),
                          (trace.START_MARGIN_S + 4 + trace.END_MARGIN_S) * 1000)
 
+    def test_recording_counts_literal_sleep_spellings(self):
+        for command, milliseconds in (("sleep  \t4", 4000), ("sleep .5", 500),
+                                      ("sleep 4.", 4000), ("sleep '+4e0'", 4000),
+                                      ('sleep "4s" # wait', 4000), ("sleep .5m", 30000),
+                                      ("sleep .5h", 1800000), ("sleep .5d", 43200000),
+                                      ("sleep 0", 0)):
+            with self.subTest(command=command):
+                self.assertEqual(trace.recording_ms([command]), 5000 + milliseconds)
+
+    def test_recording_rounds_up_to_cover_fractional_milliseconds(self):
+        self.assertEqual(trace.recording_ms(["sleep .0001"]), 5001)
+        self.assertEqual(trace.recording_ms(["sleep 0.35"] * 24), 13400)
+
     def test_config_traces_the_launcher_for_that_long(self):
         self.assertEqual(trace.perfetto_config("com.gathin.tvhome", 9000), CONFIG_9000)
 
@@ -157,8 +170,8 @@ class ArgumentTest(unittest.TestCase):
             out = Path(tmp) / ("a" * 300)
             try:
                 os.stat(out)
-            except OSError:
-                pass
+            except OSError as e:
+                too_long = e.strerror
             else:
                 self.skipTest("this filesystem stats a 300-character name")
             err = self.parse_error(["nav", "--out", str(out)])
@@ -171,7 +184,7 @@ class ArgumentTest(unittest.TestCase):
             err = self.parse_error(["nav", "--out", str(out / "before")])
             self.assertIn(str(out), err)
             self.assertIn("cannot be looked at", err)
-            self.assertIn("File name too long", err)
+            self.assertIn(too_long, err)
 
     def test_a_folder_or_a_new_folder_is_still_accepted(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -355,6 +368,32 @@ class RecordTest(unittest.TestCase):
         self.assertIn(mock.call(2.0), sleep.call_args_list)
         self.assertIn(mock.call(1.5), sleep.call_args_list)
 
+    def test_formatted_sleeps_send_the_full_config_and_wait_on_the_host(self):
+        for steps in (["sleep  \t4"], ["sleep .5"] * 8,
+                      ["sleep '.5s' # wait"] * 8, ["sleep 4e0"]):
+            with self.subTest(steps=steps):
+                device = FakeDevice()
+                size, sleep = self.record(device, [], steps)
+                commands = [c[1] for c in device.calls if c[0] == "shell"]
+                start = next(c for c in commands if "| perfetto " in c)
+                encoded = re.search(r"echo (\S+) \| base64 -d", start).group(1)
+                self.assertEqual(base64.b64decode(encoded), CONFIG_9000)
+                self.assertFalse(any(step in commands for step in steps))
+                delay = 0.5 if len(steps) == 8 else 4.0
+                self.assertEqual(sleep.call_args_list,
+                                 [mock.call(3), *[mock.call(delay) for _ in steps], mock.call(2)])
+                self.assertEqual(size, len(b"trace"))
+
+    def test_nonliteral_and_compound_commands_are_forwarded_unchanged(self):
+        for command in ("echo 'sleep 99'", "sleep .5; echo done", "sleep $WAIT",
+                        "sleep", "sleep invalid", "sleep 'unterminated", "sleep inf",
+                        "sleep 1#note; echo done", "sleep\n1", "sleep 1 # comment\necho done"):
+            with self.subTest(command=command), mock.patch.object(trace.time, "sleep") as sleep:
+                remote = mock.Mock()
+                trace._run(remote, command)
+                remote.assert_called_once_with(command)
+                sleep.assert_not_called()
+
     def test_waits_on_the_pid_perfetto_reports(self):
         device = FakeDevice("1234\n")
         self.record(device, [], ["sleep 1"])
@@ -474,6 +513,48 @@ class RecordPreservationTest(unittest.TestCase):
                 self.assertEqual(self.snapshot(path.parent), before, "only the recording changes")
                 self.assertEqual([c[0] for c in device.calls[-2:]], ["pull", "shell"])
                 self.assertEqual(device.calls[-1][1], f"rm -f {trace.REMOTE}")
+
+    def test_local_cleanup_failure_keeps_a_published_recording_successful(self):
+        for existing in (False, True):
+            with self.subTest(existing=existing), self.files(existing) as (path, before):
+                error = PermissionError(13, "staging folder is busy")
+                with mock.patch.object(tempfile.TemporaryDirectory, "_rmtree", side_effect=error), \
+                     contextlib.redirect_stderr(io.StringIO()) as warnings:
+                    self.assertEqual(self.record(self.device(), path), 5)
+                self.assertEqual(path.read_bytes(), b"trace")
+                self.assertIn(str(path), warnings.getvalue())
+                self.assertIn("warning:", warnings.getvalue())
+                self.assertEqual(len(list(path.parent.glob(".trace-*"))), 1)
+                self.assertEqual((path.parent / "unrelated.txt").read_bytes(), b"keep this too")
+
+    def test_main_finishes_metadata_and_later_runs_after_local_cleanup_failures(self):
+        for failed in ({1}, {2}, {1, 2, 3, 4}):
+            with self.subTest(cleanups=failed), self.files() as (path, before):
+                device = self.device()
+                remove = tempfile.TemporaryDirectory._rmtree
+                calls = []
+
+                def cleanup(folder, *args, **kwargs):
+                    calls.append(folder)
+                    if len(calls) in failed:
+                        raise PermissionError(13, "staging folder is busy")
+                    return remove(folder, *args, **kwargs)
+
+                with self.main_modules(device), mock.patch.object(trace.time, "sleep"), \
+                     mock.patch.object(tempfile.TemporaryDirectory, "_rmtree", side_effect=cleanup), \
+                     contextlib.redirect_stdout(io.StringIO()) as output, \
+                     contextlib.redirect_stderr(io.StringIO()) as warnings:
+                    self.assertIsNone(trace.main(["home", "--app", OTHER, "--runs", "2",
+                                                  "--out", str(path.parent)]))
+                self.assertTrue(device.closed)
+                for run in (1, 2):
+                    recording = path.with_name(f"home-{run}.pftrace")
+                    self.assertEqual(recording.read_bytes(), b"trace")
+                    data = json.loads(recording.with_suffix(".json").read_text())
+                    self.assertEqual((data["scenario"], data["run"]), ("home", run))
+                    self.assertIn(f"{recording}: 5 bytes", output.getvalue())
+                self.assertEqual(warnings.getvalue().count("warning:"), len(failed))
+                self.assertEqual(len(list(path.parent.glob(".trace-*"))), len(failed))
 
     def test_failed_downloads_preserve_existing_files_or_leave_no_new_file(self):
         for how in ("before", "partial", "empty", "startup", "cleanup"):

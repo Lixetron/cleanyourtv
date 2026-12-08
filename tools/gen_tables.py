@@ -39,8 +39,8 @@ installs Pillow into and the one the two card scripts' own usage lines name; a c
 one whose venv interpreter cannot be started at all - uses the Python that ran this script, and an interpreter
 that starts for the Pillow probe but not for the picture is reported as a picture that was not drawn, not as a
 traceback.
-2 what it was given cannot be read: a tv.json, a marker, or the path in --root or --adopt (nothing is written
-then), or a page or a tv.json it cannot write: the pages
+2 what it was given cannot be read: a tv.json, a marker, or the path in --root, --adopt or --font (nothing is
+written then), or a page or a tv.json it cannot write: the pages
 are written beside themselves and replaced only once all of them are, so such a run leaves every page with
 the text it had and names the one that stopped it (the tv.json files an --adopt run already wrote stay
 written), or an --adopt row main has changed since the PR was written: the tv.json files the patch did
@@ -54,11 +54,12 @@ import os
 import re
 import shutil
 import stat
+import shlex
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 KEYS = ("tv", "os", "brand", "notes")
 OPTIONAL = ("readme_os",)
@@ -116,7 +117,7 @@ def load(root, allow_missing=False):
                             f"(see CONTRIBUTING.md, step 4)")
             continue
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
         except OSError as e:
             problems.append(f"{where}: cannot read ({e.strerror or e})")
             continue
@@ -137,9 +138,18 @@ def load(root, allow_missing=False):
             value = data.get(key)
             # A value that is not a string has no link to read, and check_cell has already said it is wrong.
             for target in LINK.findall(value if isinstance(value, str) else ""):
-                if re.match(r"^(https?:|mailto:|#)", target):
+                # URI schemes are case-insensitive; keep the original link text and path unchanged.
+                if target.lower().startswith(("http:", "https:", "mailto:", "#")):
                     continue
-                if not (root / "examples" / target.split("#")[0]).exists():
+                # Strip the fragment before decoding: %23 belongs to the filename, not the anchor.
+                local = unquote(target.split("#")[0])
+                # An absolute path, or enough ../ to leave the checkout, names a file on this machine that
+                # is not on the page: os.path.join drops root for the first, and both used to pass.
+                # A drive-relative `D:x` is neither, and commonpath raises on a drive it does not share.
+                path = os.path.normpath(os.path.join(root, "examples", local))
+                if os.path.isabs(local) or os.path.splitdrive(local)[0] or \
+                        os.path.commonpath([os.path.abspath(path), os.path.abspath(root)]) != \
+                        os.path.abspath(root) or not os.path.exists(path):
                     problems.append(f"{where}: the link {target} in \"{key}\" leads nowhere "
                                     f"(links are relative to examples/)")
         entries.append((folder.name, data))
@@ -597,6 +607,20 @@ def card_python(root):
     return sys.executable
 
 
+def as_command(path):
+    """`path` as the first word of a command the reader pastes: quoted when it has a space in it."""
+    if os.name != "nt":
+        return shlex.quote(path)
+    word = subprocess.list2cmdline([path])
+    # PowerShell parses a leading quoted string as text, not a program; `& ` runs it.
+    return f"& {word}" if word.startswith('"') else word
+
+
+def shell_note(command):
+    """Names the shell a command starting with the `& ` call operator is written for; empty otherwise."""
+    return " (PowerShell; in cmd or Git Bash leave out the leading &)" if command.startswith("& ") else ""
+
+
 def redraw(root, font):
     """Draw docs/stats.png then docs/card.jpg through the two card scripts; a line saying what stopped, or None.
 
@@ -628,11 +652,13 @@ def redraw(root, font):
             # interpreter that failed is not one, so the remedy names the Python that ran this script).
             return (f"{out} was not redrawn: cannot start {shown} ({e.strerror}). The tables are written; "
                     f"draw the picture with an interpreter that runs, then commit it with the tables: "
-                    f"{sys.executable} {script} <Fredoka.ttf> {out}")
+                    f"{as_command(sys.executable)} {script} <Fredoka.ttf> {out}"
+                    f"{shell_note(as_command(sys.executable))}")
         if done.returncode:
             return (f"{out} was not redrawn: {script} exited {done.returncode} and its line above says why. "
                     f"The tables are written; redraw the picture once that is fixed, with "
-                    f"{shown} {script} <Fredoka.ttf> {out}, and commit it with the tables.")
+                    f"{as_command(shown)} {script} <Fredoka.ttf> {out}{shell_note(as_command(shown))}, "
+                    f"and commit it with the tables.")
     return None
 
 
@@ -646,10 +672,29 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.check and a.adopt is not None:
         ap.error("--check and --adopt cannot be used together")
-    if a.font is not None and not Path(a.font).is_file():
+    if a.font is not None:
         # The scripts this hands the font to exit with their own line, but subprocess.run(check=True) would
         # then turn that into a CalledProcessError traceback, which names neither the file nor where it is.
-        ap.error(f"cannot open the font at {a.font!r}: Fredoka (variable TTF, Google Fonts) is not in this repo")
+        # Judged with os.stat rather than Path.is_file(), because a name the filesystem will not look at -
+        # longer than NAME_MAX, or under a folder this user may not traverse - got two different answers out
+        # of is_file() across the versions this runs on: up to 3.13 it re-raises that OSError, so the run
+        # ended in a traceback at 1, the code --check keeps for tables that are out of date, over a run that
+        # read and wrote nothing; 3.14 swallows every OSError and answers False, so the same word printed the
+        # "not in this repo" sentence for a name that is there. One stat, then: the two ordinary ways a path is
+        # not a font keep that sentence, and every other refusal names the path and the system's words, as
+        # --root's does. The last answer is os.path.isfile()'s - a second read of a stat that just succeeded,
+        # which cannot raise the way is_file() did, so nothing on this path becomes a traceback.
+        not_in_the_repo = (f"cannot open the font at {a.font!r}: Fredoka (variable TTF, Google Fonts) is not in "
+                           f"this repo")
+        try:
+            os.stat(a.font)
+        except (FileNotFoundError, NotADirectoryError):
+            ap.error(not_in_the_repo)
+        except OSError as e:
+            ap.error(f"--font {a.font!r}: cannot be looked at ({e.strerror or e}). Nothing was read or "
+                     f"written, so no picture was drawn: name a font this run can read.")
+        if not os.path.isfile(a.font):
+            ap.error(not_in_the_repo)
     root = Path(a.root)
     patch, problem = read_inputs(root, a.adopt)
     if problem:
