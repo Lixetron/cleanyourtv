@@ -89,10 +89,11 @@ because FairPlay cannot be decrypted.
 ```bash
 git remote add upstream https://github.com/Gathin23/cleanyourtv.git   # already added here
 git fetch upstream
-git merge upstream/main        # on this branch: themes/README.md conflicts (this fork's hold_input_keycodes
-                               # row beside upstream's rewritten app_keys row); keep both rows. Earlier merges
-                               # also conflicted in InputKeyService.java: keep both the hold block and upstream's
-                               # app_keys front: entries
+git merge upstream/main        # conflicts seen so far: themes/README.md (this fork's hold_input_keycodes row
+                               # beside upstream's rewritten app_keys row; keep both), InputKeyService.java (keep
+                               # the hold block beside upstream's app_keys entries and needsInputsFallback), and
+                               # launcher/app/build.gradle (keep upstream's bootListing placeholder and the
+                               # fork's BUILD_DATE stamp; the fork's versionCode stays the higher one)
 ```
 
 ## Publishing this fork

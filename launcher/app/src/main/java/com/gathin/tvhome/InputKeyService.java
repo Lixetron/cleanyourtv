@@ -9,6 +9,7 @@ import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
 import java.util.Collections;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 
 /**
  * Maps the remote's Input button to the system input switcher, from any app. Remotes such as the Chromecast voice
@@ -140,6 +141,22 @@ public class InputKeyService extends AccessibilityService {
         }
     }
 
+    /** The configured vendor panel, or the stock input switcher when there is none or it did not start. */
+    private void openInputsFallback() {
+        try {
+            if (needsInputsFallback(config.sourcePanelService, () -> MainActivity.openSourcePanel(this,
+                    config.sourcePanelService, config.sourcePanelAction, config.sourcePanelExtra))) {
+                startActivity(new Intent(ACTION_VIEW_INPUTS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            }
+        } catch (ActivityNotFoundException | SecurityException ignored) {
+        }
+    }
+
+    /** True when the stock input switcher must open: no vendor panel is configured or it did not start. */
+    static boolean needsInputsFallback(String panelService, BooleanSupplier openPanel) {
+        return panelService.isEmpty() || !openPanel.getAsBoolean();
+    }
+
     @Override
     protected boolean onKeyEvent(KeyEvent event) {
         if (consumeVolumeKeys && VolumeKeys.handle(this, event)) return true;
@@ -157,17 +174,7 @@ public class InputKeyService extends AccessibilityService {
             return false;
         }
         if (!isInputKey(event.getKeyCode())) return false;
-        if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
-            try {
-                if (!config.sourcePanelService.isEmpty()) {
-                    MainActivity.openSourcePanel(this, config.sourcePanelService,
-                            config.sourcePanelAction, config.sourcePanelExtra);
-                } else {
-                    startActivity(new Intent(ACTION_VIEW_INPUTS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-                }
-            } catch (ActivityNotFoundException | SecurityException ignored) {
-            }
-        }
+        if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) openInputsFallback();
         return true;
     }
 
